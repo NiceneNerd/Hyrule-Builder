@@ -3,8 +3,9 @@ use anyhow::{Context, Result};
 use join_str::jstr;
 use path_slash::PathBufExt;
 use phf::phf_map;
+use rayon::prelude::*;
 use roead::{
-    aamp::{hash_name, ParameterIO, ParameterListing},
+    aamp::{ParameterListing, hash_name},
     sarc::SarcWriter,
     yaz0::compress,
 };
@@ -189,7 +190,7 @@ impl<'a> Debug for Actor<'a> {
 
 impl<'a> Actor<'a> {
     pub fn new(builder: &'a super::Builder, file: &Path) -> Result<Option<Self>> {
-        let actor_link = ParameterIO::from_text(fs::read_to_string(file)?)?;
+        let actor_link = parse_aamp_text(&fs::read_to_string(file)?)?;
         let root = builder.source_content();
         let files: Vec<PathBuf> = actor_link
             .objects()
@@ -255,38 +256,47 @@ impl<'a> Actor<'a> {
 
     pub fn build(self) -> Result<Vec<u8>> {
         self.builder.vprint(&jstr!("Building actor {&self.name}"));
-        let mut pack = SarcWriter::new(self.builder.endian());
         let root = self.builder.source.join(&self.builder.content);
-        self.files.into_iter().try_for_each(|f| -> Result<()> {
-            let mut filename = f.strip_prefix(&root)?.to_owned();
-            if get_ext(&filename)? == "yml" {
-                filename = filename.with_extension("");
-            }
-            match self.builder.get_resource_data(&f) {
-                Ok(data) => pack.add_file(
-                    filename.to_slash_lossy(),
-                    data,
-                ),
-                Err(e) => {
-                    if let Some(err) = e.downcast_ref::<std::io::Error>() {
-                        if let std::io::ErrorKind::NotFound = err.kind() {
-                            if filename.starts_with("Physics") {
-                                self.builder.warn(&(
-                                    jstr!("Havok file {&f.to_slash_lossy()} not found for actor {&self.name}.\n")
-                                    + "Ignore if intentionally using a file not in the actor pack."))?;
-                                return Ok(())
+        // Convert members in parallel, insert into the archive serially.
+        // Sorting keeps the archive deterministic regardless of HashSet order.
+        let mut entries = self
+            .files
+            .into_par_iter()
+            .map(|f| -> Result<Option<(String, Vec<u8>)>> {
+                let mut filename = f.strip_prefix(&root)?.to_owned();
+                if get_ext(&filename)? == "yml" {
+                    filename = filename.with_extension("");
+                }
+                match self.builder.get_resource_data(&f) {
+                    Ok(data) => Ok(Some((filename.to_slash_lossy().into_owned(), data))),
+                    Err(e) => {
+                        if let Some(err) = e.downcast_ref::<std::io::Error>() {
+                            if let std::io::ErrorKind::NotFound = err.kind() {
+                                if filename.starts_with("Physics") {
+                                    self.builder.warn(&(
+                                        jstr!("Havok file {&f.to_slash_lossy()} not found for actor {&self.name}.\n")
+                                            + "Ignore if intentionally using a file not in the actor pack."))?;
+                                    return Ok(None);
+                                }
                             }
                         }
+                        Err(e)
                     }
-                    return Err(e);
                 }
-            }
-            Ok(())
-        })?;
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut pack = SarcWriter::new(self.builder.endian());
+        for (filename, data) in entries {
+            pack.add_file(filename, data);
+        }
         self.builder.vprint(&jstr!("Built actor {&self.name}"));
         let data = pack.to_binary();
         self.builder
-            .set_resource_size(&jstr!("Actor/Pack/{&self.name}.bactorpack"), &data);
+            .set_resource_size(&jstr!("Actor/Pack/{&self.name}.bactorpack"), &data)?;
         Ok(compress(data))
     }
 }

@@ -1,8 +1,9 @@
 use super::{Builder, Result};
-use crate::util::get_ext;
+use crate::util::{get_ext, parse_byml};
 use anyhow::Context;
 use join_str::jstr;
 use path_slash::PathBufExt;
+use rayon::prelude::*;
 use roead::{
     byml::{Byml, Map},
     sarc::SarcWriter,
@@ -60,21 +61,15 @@ impl<'a> Debug for Event<'a> {
 }
 
 impl<'a> Event<'a> {
-    pub fn new(
-        builder: &'a Builder,
-        file: &Path,
-    ) -> Result<(
-        std::collections::hash_map::IntoIter<smartstring::alias::String, roead::byml::Byml>,
-        Option<Self>,
-    )> {
+    pub fn new(builder: &'a Builder, file: &Path) -> Result<(Map, Option<Self>)> {
         let name = file
             .file_stem()
             .context("Missing filename")?
             .to_str()
             .unwrap()
             .trim_end_matches(".info");
-        let event_info: Map = Byml::from_text(
-            fs::read_to_string(file)
+        let event_info: Map = parse_byml(
+            &fs::read_to_string(file)
                 .with_context(|| format!("Failed to read event file at {}", file.display()))?,
         )
         .with_context(|| format!("Failed to parse YAML at {}", file.display()))?
@@ -88,7 +83,7 @@ impl<'a> Event<'a> {
         })
         .collect();
         if builder.title_events.contains(name) {
-            return Ok((event_info.into_iter(), None));
+            return Ok((event_info, None));
         }
         let root = builder.source_content();
         let event_flow_root = root.join("EventFlow");
@@ -124,7 +119,7 @@ impl<'a> Event<'a> {
         {
             builder.vprint(&jstr!("Event {&name} modified"));
             Ok((
-                event_info.into_iter(),
+                event_info,
                 Some(Self {
                     builder,
                     files,
@@ -132,43 +127,54 @@ impl<'a> Event<'a> {
                 }),
             ))
         } else {
-            Ok((event_info.into_iter(), None))
+            Ok((event_info, None))
         }
     }
 
     pub fn build(self) -> Result<Vec<u8>> {
         self.builder
             .vprint(&jstr!("Building event pack {&self.name}"));
-        let mut pack = SarcWriter::new(self.builder.endian());
         let root = self.builder.source.join(&self.builder.content);
-        self.files.into_iter().try_for_each(|f| -> Result<()> {
-            let mut filename = f
-                .strip_prefix(&root)
-                .with_context(|| f.to_slash_lossy().to_string())?
-                .to_owned();
-            if !f.exists() {
-                if !self
-                    .builder
-                    .title_events
-                    .any(|e| f.file_name().unwrap().to_str().unwrap().contains(e))
-                    && !root.join("Pack/TitleBG.pack").join(&filename).exists()
-                {
-                    self.builder.warn(&jstr!(
-                        "Event {&self.name} missing file {&f.to_slash_lossy()}"
-                    ))?;
+        // Convert members in parallel, insert into the archive serially.
+        let mut entries = self
+            .files
+            .into_par_iter()
+            .map(|f| -> Result<Option<(String, Vec<u8>)>> {
+                let mut filename = f
+                    .strip_prefix(&root)
+                    .with_context(|| f.to_slash_lossy().to_string())?
+                    .to_owned();
+                if !f.exists() {
+                    if !self
+                        .builder
+                        .title_events
+                        .any(|e| f.file_name().unwrap().to_str().unwrap().contains(e))
+                        && !root.join("Pack/TitleBG.pack").join(&filename).exists()
+                    {
+                        self.builder.warn(&jstr!(
+                            "Event {&self.name} missing file {&f.to_slash_lossy()}"
+                        ))?;
+                    }
+                    return Ok(None);
+                };
+                if get_ext(&filename)? == "yml" {
+                    filename = filename.with_extension("");
                 }
-                return Ok(());
-            };
-            if get_ext(&filename)? == "yml" {
-                filename = filename.with_extension("");
-            }
-            let data = self.builder.get_resource_data(&f)?;
-            pack.add_file(filename.to_slash_lossy(), data);
-            Ok(())
-        })?;
+                let data = self.builder.get_resource_data(&f)?;
+                Ok(Some((filename.to_slash_lossy().into_owned(), data)))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut pack = SarcWriter::new(self.builder.endian());
+        for (filename, data) in entries {
+            pack.add_file(filename, data);
+        }
         let data = pack.to_binary();
         self.builder
-            .set_resource_size(&jstr!("Event/{&self.name}.beventpack"), &data);
+            .set_resource_size(&jstr!("Event/{&self.name}.beventpack"), &data)?;
         self.builder.vprint(&jstr!("Built event {&self.name}"));
         Ok(compress(data))
     }

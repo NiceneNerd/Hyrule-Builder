@@ -3,7 +3,7 @@ use crate::{
     settings::{ConfigCommand, Settings},
 };
 use add::AddCommand;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use botw_utils::hashes::{Platform, StockHashTable};
 use builder::WarnLevel;
 use colored::*;
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use structopt::{clap::AppSettings::ColoredHelp, StructOpt};
+use structopt::{StructOpt, clap::AppSettings::ColoredHelp};
 
 mod add;
 mod builder;
@@ -202,12 +202,9 @@ fn main() -> Result<()> {
                 file_times: HashMap::default(),
                 meta,
                 modified_files: HashSet::with_hasher(FxBuildHasher),
+                sorted_modified: std::sync::OnceLock::new(),
                 actorinfo: None,
-                hash_table: StockHashTable::new(&if be {
-                    Platform::WiiU
-                } else {
-                    Platform::Switch
-                }),
+                hash_table: StockHashTable::new(if be { Platform::WiiU } else { Platform::Switch }),
                 size_table: Arc::new(Mutex::new({
                     let try_table = output
                         .join(&content)
@@ -234,7 +231,7 @@ fn main() -> Result<()> {
                                 rstb::Endian::Big
                             } else {
                                 rstb::Endian::Little
-                            })
+                            })?
                         }
                     }
                 })),

@@ -1,13 +1,13 @@
 [package]
 name = "hyrule-builder"
 version = "0.11.0"
-edition = "2021"
+edition = "2024"
 readme = "README.md"
-rust-version = "1.80"
+rust-version = "1.100"
 
 [dependencies]
 anyhow = "1"
-botw-utils = "0.5.1"
+botw-utils = "0.6.0"
 colored = "2"
 crc = "3.2"
 dirs2 = "3.0"
@@ -15,13 +15,13 @@ dunce = "1.0"
 fs-err = "2.8"
 join_str = "0.1.0"
 glob = "0.3"
-msyt = { git = "https://github.com/NiceneNerd/msyt", rev = "f5d0c6e33cc8d12d66f1dd0d329ecf00bcbb9c51" }
+msyt = { git = "https://github.com/NiceneNerd/msyt", tag = "v2.0.1" }
 path-slash = "0.2.1"
 phf = { version = "0.11.2", features = ["macros"] }
 rayon = "1"
-roead = { version = "1", features = ["yaml"] }
+roead = { version = "2.1.1", features = ["yaml"] }
 rustc-hash = "2.0.0"
-rstb = { version = "1", features = ["botw-data", "json"] }
+rstb = { version = "2.0.0", features = ["botw-data", "json"] }
 scc = "2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

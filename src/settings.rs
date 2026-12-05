@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use crate::Result;
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use structopt::StructOpt;

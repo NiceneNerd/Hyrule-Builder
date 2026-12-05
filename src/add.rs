@@ -1,9 +1,9 @@
-use crate::{settings::Settings, unbuilder::Unbuilder};
-use anyhow::{anyhow, Context, Result};
+use crate::{settings::Settings, unbuilder::Unbuilder, util::parse_byml};
+use anyhow::{Context, Result, anyhow};
 use join_str::jstr;
 use roead::{
-    aamp::{hash_name, Parameter, ParameterIO, ParameterListing},
-    byml::Byml,
+    aamp::{self, Parameter, ParameterIO, ParameterListing, hash_name},
+    byml::{self, Byml},
     sarc::Sarc,
     yaz0::decompress,
 };
@@ -110,32 +110,39 @@ impl AddCommand {
             let actorlink = Some(jstr!("Actor/ActorLink/{&base_actor}.bxml"));
             println!("Cloning actor files...");
             for file in sarc.files() {
-                let (is_yml, out_data) = match &file.data[..4] {
-                    b"AAMP" => (true, {
-                        let mut pio = ParameterIO::from_binary(file.data)?;
-                        if let Some(new_actor) = new_actor {
-                            if file.name == actorlink.as_deref() {
-                                for link in super::builder::actor::ACTOR_LINKS.keys() {
-                                    if let Some(target) = pio
-                                        .object_mut(hash_name("LinkTarget"))
-                                        .context("Actor link missing LinkTarget")?
-                                        .get_mut(*link)
-                                    {
-                                        if target.as_str()? != "Dummy" {
-                                            *target =
-                                                Parameter::StringRef(new_actor.as_str().into());
-                                        }
-                                    }
+                let (is_yml, out_data) = if file.data.starts_with(b"AAMP") {
+                    (true, {
+                        if new_actor.is_some() && file.name == actorlink.as_deref() {
+                            let mut pio = ParameterIO::from_binary(file.data)?;
+                            let new_actor = new_actor.as_ref().unwrap();
+                            for link in super::builder::actor::ACTOR_LINKS.keys() {
+                                if let Some(target) = pio
+                                    .object_mut(hash_name("LinkTarget"))
+                                    .context("Actor link missing LinkTarget")?
+                                    .get_mut(*link)
+                                    && target.as_str()? != "Dummy"
+                                {
+                                    *target = Parameter::StringRef(new_actor.as_str().into());
                                 }
                             }
+                            pio.to_text().into_bytes()
+                        } else {
+                            aamp::borrow::ParameterIO::from_binary(file.data)?
+                                .to_text()
+                                .into_bytes()
                         }
-                        pio.to_text().as_bytes().to_vec()
-                    }),
-                    b"BY\x00\x02" | b"YB\x02\x00" => (
+                    })
+                } else if file.data.starts_with(b"BY\x00\x02")
+                    || file.data.starts_with(b"YB\x02\x00")
+                {
+                    (
                         true,
-                        Byml::from_binary(file.data)?.to_text().as_bytes().to_vec(),
-                    ),
-                    _ => (false, file.data.to_vec()),
+                        byml::borrow::Byml::from_binary(file.data)?
+                            .to_text()
+                            .into_bytes(),
+                    )
+                } else {
+                    (false, file.data.to_vec())
                 };
                 let out = if !minimal || file.name == actorlink.as_deref() {
                     let path = Path::new(file.name.unwrap());
@@ -163,8 +170,8 @@ impl AddCommand {
                 if !actorinfo_root.exists() {
                     return Err(anyhow!("Cannot clone actor without actor info in mod"));
                 } else {
-                    let mut info = Byml::from_text(
-                        fs::read_to_string(actorinfo_root.join(jstr!("{&base_actor}.info.yml")))
+                    let mut info = parse_byml(
+                        &fs::read_to_string(actorinfo_root.join(jstr!("{&base_actor}.info.yml")))
                             .context("Base actor info not found")?,
                     )?;
                     info["name"] = Byml::String(new_actor.into());
@@ -224,7 +231,8 @@ impl AddCommand {
             }
             .context("Game directories not set")?
             .join(&map_path);
-            let mubin = Byml::from_binary(decompress(fs::read(source)?)?)?;
+            let data = decompress(fs::read(source)?)?;
+            let mubin = byml::borrow::Byml::from_binary(&data)?;
             let out = project
                 .join(if be {
                     "aoc/0010"
@@ -260,24 +268,30 @@ impl AddCommand {
             .context("Game directory not set")?
             .join(jstr!("Event/{&base_event}.sbeventpack"));
             println!("Loading base event pack...");
-            let sarc = Sarc::new(decompress(fs::read(&base_pack).with_context(|| {
-                format!("Base pack not found at {}", base_pack.display())
-            })?)?)?;
+            let sarc = Sarc::new(
+                fs::read(&base_pack)
+                    .with_context(|| format!("Base pack not found at {}", base_pack.display()))?,
+            )?;
             for (file, data) in sarc
                 .files()
                 .filter_map(|file| file.name.map(|n| (n, file.data)))
             {
-                let (is_yml, out_data) = match &data[..4] {
-                    b"AAMP" => (true, {
-                        ParameterIO::from_binary(data)?
+                let (is_yml, out_data) = if data.starts_with(b"AAMP") {
+                    (
+                        true,
+                        aamp::borrow::ParameterIO::from_binary(data)?
                             .to_text()
-                            .as_bytes()
-                            .to_vec()
-                    }),
-                    b"BY\x00\x02" | b"YB\x02\x00" => {
-                        (true, Byml::from_binary(data)?.to_text().as_bytes().to_vec())
-                    }
-                    _ => (false, data.to_vec()),
+                            .into_bytes(),
+                    )
+                } else if data.starts_with(b"BY\x00\x02") || data.starts_with(b"YB\x02\x00") {
+                    (
+                        true,
+                        byml::borrow::Byml::from_binary(data)?
+                            .to_text()
+                            .into_bytes(),
+                    )
+                } else {
+                    (false, data.to_vec())
                 };
                 let file: PathBuf = if new_event.is_some() && !minimal && file.contains(base_event)
                 {
@@ -302,8 +316,8 @@ impl AddCommand {
                 if !eventinfo_root.exists() {
                     return Err(anyhow!("Cannot clone event without event info in mod"));
                 } else {
-                    let mut info = Byml::from_text(
-                        fs::read_to_string(eventinfo_root.join(jstr!("{&base_event}.info.yml")))
+                    let mut info = parse_byml(
+                        &fs::read_to_string(eventinfo_root.join(jstr!("{&base_event}.info.yml")))
                             .context("Base event info not found")?,
                     )?;
                     if !minimal {

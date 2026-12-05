@@ -1,8 +1,8 @@
-use anyhow::{format_err, Context, Result};
+use anyhow::{Context, Result, format_err};
 pub use botw_utils::extensions::{AAMP_EXTS, BYML_EXTS};
 use join_str::jstr;
 use path_slash::PathExt;
-use roead::aamp::ParameterIO;
+use roead::{aamp::ParameterIO, byml::Byml};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -45,10 +45,257 @@ pub fn get_ext(file: &Path) -> Result<&str> {
         .context("Invalid UTF 8 in file extension")
 }
 
+fn relax_yaml_flow(text: &str) -> String {
+    let mut output = String::with_capacity(text.len() + 16);
+    let mut flow_depth = 0usize;
+    let mut quote = None;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if flow_depth > 0
+            && !body.is_empty()
+            && !body.starts_with(char::is_whitespace)
+            && !body.starts_with('#')
+        {
+            output.push_str("  ");
+        }
+        output.push_str(body);
+        if !body.is_empty() {
+            output.push('\n');
+        }
+        let mut escaped = false;
+        for ch in body.chars() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && q == '"' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '#' => break,
+                '{' | '[' => flow_depth += 1,
+                '}' | ']' => flow_depth = flow_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    output
+}
+
+fn repair_yaml_flow_missing_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len() + 16);
+    let mut quote = None;
+    let mut escaped = false;
+    let mut flow_stack: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            output.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            output.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '{' || ch == '[' {
+            flow_stack.push(ch);
+            output.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '}' || ch == ']' {
+            if flow_stack.last().copied() == Some(if ch == '}' { '{' } else { '[' }) {
+                flow_stack.pop();
+            }
+            output.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace()
+            && flow_stack.last() == Some(&'{')
+            && let Some(last) = output.chars().rev().find(|c| !c.is_whitespace())
+            && !matches!(last, '{' | ',' | ':' | '[')
+        {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let mut k = j;
+            if k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_' || chars[k] == '-')
+            {
+                k += 1;
+                while k < chars.len()
+                    && (chars[k].is_alphanumeric() || matches!(chars[k], '_' | '-' | '.'))
+                {
+                    k += 1;
+                }
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                if k < chars.len()
+                    && chars[k] == ':'
+                    && k + 1 < chars.len()
+                    && (chars[k + 1].is_whitespace() || matches!(chars[k + 1], ',' | '}' | ']'))
+                {
+                    output.push(',');
+                }
+            }
+        }
+        output.push(ch);
+        i += 1;
+    }
+    output
+}
+
+pub fn parse_byml(text: &str) -> Result<Byml> {
+    if let Ok(v) = Byml::from_text(text) {
+        return Ok(v);
+    }
+    // Only retry with a repair if it actually changed the text; re-parsing an
+    // identical string is guaranteed to fail again.
+    let relaxed = relax_yaml_flow(text);
+    if relaxed != text {
+        if let Ok(v) = Byml::from_text(&relaxed) {
+            return Ok(v);
+        }
+    }
+    let repaired = repair_yaml_flow_missing_commas(text);
+    if repaired != text {
+        if let Ok(v) = Byml::from_text(&repaired) {
+            return Ok(v);
+        }
+        if relaxed != text {
+            if let Ok(v) = Byml::from_text(&relax_yaml_flow(&repaired)) {
+                return Ok(v);
+            }
+        }
+    }
+    Err(Byml::from_text(text).unwrap_err().into())
+}
+
+pub fn parse_aamp_text(text: &str) -> Result<ParameterIO> {
+    if let Ok(v) = ParameterIO::from_text(text) {
+        return Ok(v);
+    }
+    let relaxed = relax_yaml_flow(text);
+    if relaxed != text {
+        if let Ok(v) = ParameterIO::from_text(&relaxed) {
+            return Ok(v);
+        }
+    }
+    let repaired = repair_yaml_flow_missing_commas(text);
+    if repaired != text {
+        if let Ok(v) = ParameterIO::from_text(&repaired) {
+            return Ok(v);
+        }
+        if relaxed != text {
+            if let Ok(v) = ParameterIO::from_text(&relax_yaml_flow(&repaired)) {
+                return Ok(v);
+            }
+        }
+    }
+    Err(ParameterIO::from_text(text).unwrap_err().into())
+}
+
+fn parse_msyt_once(text: &str) -> Result<msyt::Msyt> {
+    serde_yml::from_str(text).or_else(|e| {
+        let deser = serde_yml::Deserializer::from_str(text);
+        serde_yml::with::singleton_map_recursive::deserialize(deser).context(e)
+    })
+}
+
+fn normalize_legacy_msyt_controls(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut output: Vec<String> = Vec::with_capacity(lines.len() + 8);
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        output.push(line.to_owned());
+        if line.trim() == "kind: raw" {
+            let kind_indent = line.len() - line.trim_start().len();
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < lines.len() {
+                let group = lines[j];
+                let group_indent = group.len() - group.trim_start().len();
+                if group_indent >= kind_indent
+                    && let Some((key, _)) = group.trim_start().split_once(':')
+                {
+                    output.push(format!("{}type: {}", " ".repeat(group_indent), key));
+                    let mut k = j + 1;
+                    let dedent = if k < lines.len() && !lines[k].trim().is_empty() {
+                        (lines[k].len() - lines[k].trim_start().len()).saturating_sub(group_indent)
+                    } else {
+                        0
+                    };
+                    while k < lines.len() {
+                        let child = lines[k];
+                        let child_indent = child.len() - child.trim_start().len();
+                        if !child.trim().is_empty() && child_indent <= group_indent {
+                            break;
+                        }
+                        if child.trim().is_empty() {
+                            output.push(String::new());
+                        } else {
+                            let cut = dedent.min(child_indent - group_indent);
+                            output.push(format!(
+                                "{}{}",
+                                " ".repeat(child_indent - cut),
+                                child.trim_start()
+                            ));
+                        }
+                        k += 1;
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    output.join("\n")
+}
+
+fn finalize_msyt(mut msyt: msyt::Msyt) -> msyt::Msyt {
+    if msyt.msbt.atr1_unknown.is_some_and(|size| size != 4)
+        && msyt
+            .entries
+            .values()
+            .any(|entry| entry.attributes.is_some())
+    {
+        msyt.msbt.atr1_unknown = Some(4);
+    }
+    msyt
+}
+
+pub fn parse_msyt(text: &str) -> Result<msyt::Msyt> {
+    parse_msyt_once(text)
+        .map(finalize_msyt)
+        .or_else(|_| parse_msyt_once(&normalize_legacy_msyt_controls(text)).map(finalize_msyt))
+}
+
 pub fn parse_aamp(file: &Path) -> Result<ParameterIO> {
     if file.extension() == Some(std::ffi::OsStr::new("yml")) {
-        Ok(ParameterIO::from_text(std::fs::read_to_string(file)?)
-            .with_context(|| jstr!("Failed to parse AAMP file {&file.to_slash_lossy()}"))?)
+        parse_aamp_text(&std::fs::read_to_string(file)?)
+            .with_context(|| jstr!("Failed to parse AAMP file {&file.to_slash_lossy()}"))
     } else {
         Ok(ParameterIO::from_binary(std::fs::read(file)?)
             .with_context(|| jstr!("Failed to parse AAMP file {&file.to_slash_lossy()}"))?)

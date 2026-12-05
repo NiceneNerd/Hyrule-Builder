@@ -19,27 +19,10 @@ impl<T: Send> ParallelExtend<Option<T>> for OnlySome<T> {
     }
 }
 
-pub fn unzip_some<
-    I,
-    K: Send + Ord + std::hash::Hash,
-    V: Send,
-    U: Send,
-    S: std::hash::BuildHasher + Default,
->(
-    par_iter: I,
-) -> (std::collections::HashMap<K, V, S>, Vec<U>)
+pub fn unzip_some<I, U: Send>(par_iter: I) -> (roead::byml::Map, Vec<U>)
 where
-    // let's assume we've already mapped to options
-    I: ParallelIterator<
-        Item = (
-            Option<std::collections::hash_map::IntoIter<K, V>>,
-            Option<U>,
-        ),
-    >,
+    I: ParallelIterator<Item = (Option<roead::byml::Map>, Option<U>)>,
 {
-    let (some_ts, some_us): (
-        OnlySome<std::collections::hash_map::IntoIter<K, V>>,
-        OnlySome<U>,
-    ) = par_iter.unzip();
+    let (some_ts, some_us): (OnlySome<roead::byml::Map>, OnlySome<U>) = par_iter.unzip();
     (some_ts.0.into_iter().flatten().collect(), some_us.0)
 }

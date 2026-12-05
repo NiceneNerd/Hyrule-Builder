@@ -1,5 +1,5 @@
 use super::util::*;
-use anyhow::{anyhow, format_err, Context, Result};
+use anyhow::{Context, Result, anyhow, format_err};
 use colored::*;
 use fs_err as fs;
 use join_str::jstr;
@@ -45,19 +45,17 @@ pub struct Unbuilder<'a> {
 
 #[inline]
 fn unbuild_aamp(data: &[u8], out: &Path) -> Result<()> {
-    fs::write(
-        out,
-        aamp::ParameterIO::from_binary(yaz0::decompress_if(data))?.to_text(),
-    )?;
+    let data = yaz0::decompress_if(data);
+    let pio = aamp::borrow::ParameterIO::from_binary(data.as_ref())?;
+    fs::write(out, pio.to_text())?;
     Ok(())
 }
 
 #[inline]
 fn unbuild_byml(data: &[u8], out: &Path) -> Result<()> {
-    fs::write(
-        out,
-        byml::Byml::from_binary(yaz0::decompress_if(data))?.to_text(),
-    )?;
+    let data = yaz0::decompress_if(data);
+    let byml = byml::borrow::Byml::from_binary(data.as_ref())?;
+    fs::write(out, byml.to_text())?;
     Ok(())
 }
 
@@ -207,21 +205,28 @@ impl Unbuilder<'_> {
 
     pub fn unbuild_actorinfo(&self, file: &Path) -> Result<()> {
         println!("Unbuilding actor info...");
-        let actorinfo = byml::Byml::from_binary(fs::read(file)?)?;
+        let data = fs::read(file)?;
+        let data = yaz0::decompress_if(&data);
+        let actorinfo = byml::borrow::Byml::from_binary(data.as_ref())?;
         fs::create_dir_all(self.out_content().join("Actor/ActorInfo"))?;
         actorinfo
             .as_map()?
             .get("Actors")
             .context("Invalid actor info file")?
             .as_array()?
-            .into_par_iter()
-            .try_for_each(|a| -> Result<()> {
-                let actor = a.as_map()?;
+            .iter()
+            .par_bridge()
+            .try_for_each(|actor| -> Result<()> {
+                let name_node = actor
+                    .as_map()?
+                    .get("name")
+                    .context("Actor info entry missing name")?;
+                let name = name_node.as_string()?;
                 fs::write(
                     self.out_content()
                         .join("Actor/ActorInfo")
-                        .join(jstr!(r#"{actor["name"].as_string()?}.info.yml"#)),
-                    byml::Byml::Map(actor.clone()).to_text(),
+                        .join(jstr!(r#"{name}.info.yml"#)),
+                    actor.to_text(),
                 )?;
                 Ok(())
             })?;
@@ -230,17 +235,19 @@ impl Unbuilder<'_> {
 
     fn unbuild_eventinfo(&self, data: &[u8]) -> Result<()> {
         println!("Unbuilding event info...");
-        let eventinfo = byml::Byml::from_binary(yaz0::decompress(data)?)?;
+        let data = yaz0::decompress_if(data);
+        let eventinfo = byml::borrow::Byml::from_binary(data.as_ref())?;
         let eventinfo = eventinfo.as_map()?;
         fs::create_dir_all(self.out_content().join("Event/EventInfo"))?;
         let mut events: BTreeMap<String, byml::Map> = BTreeMap::new();
-        for (name, event) in eventinfo {
+        for (name, event) in eventinfo.iter() {
+            let name = name.as_str()?;
             let base_event = name.split('<').next().unwrap();
             let sub_event = &name[name.find('<').unwrap() + 1..name.find('>').unwrap()];
             events
                 .entry(base_event.into())
                 .or_default()
-                .insert(sub_event.into(), event.clone());
+                .insert(sub_event.into(), event.to_owned());
         }
         events
             .into_par_iter()
@@ -281,7 +288,7 @@ impl Unbuilder<'_> {
             let out = output.join(name);
             fs::create_dir_all(out.parent().unwrap())?;
             if let Some(ext) = name.split('.').last() {
-                if &file.data()[0..4] == b"AAMP" {
+                if file.data().starts_with(b"AAMP") {
                     let out = out.with_extension(jstr!("{ext}.yml"));
                     if !out.exists() {
                         unbuild_aamp(file.data(), &out)?;

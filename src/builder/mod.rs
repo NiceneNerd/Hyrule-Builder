@@ -7,7 +7,7 @@ use crate::{
     builder::{actor::Actor, event::Event},
     unzip_some::unzip_some,
 };
-use anyhow::{anyhow, format_err, Context, Result};
+use anyhow::{Context, Result, anyhow, format_err};
 use botw_utils::{get_canon_name, get_canon_name_without_root, hashes::StockHashTable};
 use colored::*;
 use fs_err as fs;
@@ -15,11 +15,10 @@ use join_str::jstr;
 use path_slash::{PathBufExt, PathExt};
 use rayon::prelude::*;
 use roead::{
-    aamp::ParameterIO,
+    Endian,
     byml::{Byml, Map},
     sarc::{Sarc, SarcWriter},
-    yaz0::compress,
-    Endian,
+    yaz0::{compress, decompress},
 };
 use rstb::ResourceSizeTable;
 use rustc_hash::{FxBuildHasher, FxHashMap as HashMap};
@@ -60,6 +59,7 @@ pub struct Builder {
     pub aoc: PathBuf,
     pub file_times: HashMap<PathBuf, u64>,
     pub modified_files: HashSet<PathBuf, FxBuildHasher>,
+    pub sorted_modified: std::sync::OnceLock<Vec<PathBuf>>,
     pub hash_table: StockHashTable,
     pub compiled: SyncMap<PathBuf, Vec<u8>, FxBuildHasher>,
     pub size_table: Arc<Mutex<ResourceSizeTable>>,
@@ -74,10 +74,15 @@ pub struct Builder {
 impl Builder {
     #[inline]
     fn endian(&self) -> Endian {
+        if self.be { Endian::Big } else { Endian::Little }
+    }
+
+    #[inline]
+    fn rstb_endian(&self) -> rstb::Endian {
         if self.be {
-            Endian::Big
+            rstb::Endian::Big
         } else {
-            Endian::Little
+            rstb::Endian::Little
         }
     }
 
@@ -115,104 +120,160 @@ impl Builder {
             .skip(1)
             .find(|p| SARC_EXTS.contains(&p.extension()))
         {
-            Some(get_canon_name_without_root(
-                file.strip_prefix(sarc_root).unwrap(),
-            ))
+            get_canon_name_without_root(file.strip_prefix(sarc_root).unwrap())
+                .map(|canon| canon.into_string())
         } else if let Ok(source_rel) = file.strip_prefix(&self.source) {
-            get_canon_name(source_rel)
+            get_canon_name(source_rel).map(|canon| canon.into_string())
         } else if let Ok(out_rel) = file.strip_prefix(&self.output) {
-            get_canon_name(out_rel)
+            get_canon_name(out_rel).map(|canon| canon.into_string())
         } else {
             unreachable!()
         }
     }
 
-    fn get_resource_data(&self, file: &Path) -> Result<Vec<u8>> {
-        if let Some(data) = self.compiled.get(file) {
-            return Ok(data.clone());
+    /// Extension used for RSTB/compression decisions: the real extension, or
+    /// for `.yml` sources the extension hidden in the file stem (`foo.sbxml.yml`
+    /// -> `sbxml`).
+    fn resource_ext(file: &Path) -> Result<&str> {
+        let ext = get_ext(file)?;
+        if ext == "yml" {
+            Ok(file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .context("Uh oh")?
+                .rsplit('.')
+                .next()
+                .context("Uh oh")?)
+        } else {
+            Ok(ext)
         }
+    }
+
+    /// Read and convert a source file to its binary form, **without** Yaz0
+    /// compression, and register it in the RSTB from that uncompressed form.
+    fn get_resource_data_raw(&self, file: &Path) -> Result<Vec<u8>> {
         let bytes = std::fs::read(file)
             .with_context(|| jstr!("Failed to read {file.to_str().unwrap()}"))?;
-        let mut ext = get_ext(file)?;
+        let ext = get_ext(file)?;
         let data = if ext == "yml" {
             let text = std::str::from_utf8(&bytes)?;
             if text.len() >= 3 && &text[0..3] == "!io" {
-                ParameterIO::from_text(text)
+                parse_aamp_text(text)
                     .with_context(|| jstr!("Failed to parse AAMP file {file.to_str().unwrap()}"))?
                     .to_binary()
             } else {
-                Byml::from_text(text)
+                parse_byml(text)
                     .with_context(|| jstr!("Failed to parse BYML file {file.to_str().unwrap()}"))?
                     .to_binary(self.endian())
             }
         } else {
             bytes
         };
-        if ext == "yml" {
-            ext = file
-                .file_stem()
-                .unwrap()
-                .to_str()
-                .context("Uh oh")?
-                .rsplit('.')
-                .next()
-                .context("Uh oh")?;
-        }
+        let ext = Self::resource_ext(file)?;
         if !EXCLUDE_RSTB.contains(&ext) {
-            let mut size_table = self.size_table.lock().unwrap();
-            if let Some(canon) = self.get_canon_name(Path::new(
+            let canon = self.get_canon_name(Path::new(
                 file.to_str()
                     .context("Funky filename")?
                     .trim_end_matches(".yml"),
-            )) {
-                if self.hash_table.is_file_modded(&canon, &data, true) {
-                    if let Some(size) = rstb::calc::estimate_from_slice_and_name(
-                        &data,
+            ));
+            if let Some(canon) = canon {
+                // Some source files are already Yaz0-compressed. Decompress
+                // those once with roead and hash/estimate from the
+                // decompressed bytes: XXH64(decompressed) is exactly
+                // botw_utils::yaz0::hash(compressed), and rstb's estimator
+                // would have decompressed to the very same bytes itself.
+                let decompressed;
+                let hash_data: &[u8] = if data.starts_with(b"Yaz0") {
+                    decompressed = decompress(&data)?;
+                    &decompressed
+                } else {
+                    &data
+                };
+                if self.hash_table.is_file_modded(&canon, hash_data, true) {
+                    let size = rstb::calc::estimate_from_slice_and_name(
+                        hash_data,
                         &canon,
-                        if self.be {
-                            rstb::Endian::Big
-                        } else {
-                            rstb::Endian::Little
-                        },
-                    ) {
-                        if size > size_table.get(canon.as_str()).unwrap_or(0) {
-                            size_table.set(canon.as_str(), size);
-                        };
-                    } else {
-                        size_table.remove(canon.as_str());
+                        self.rstb_endian(),
+                    );
+                    let mut size_table = self.size_table.lock().unwrap();
+                    match size {
+                        Some(size) => {
+                            if size > size_table.get(canon.as_str()).unwrap_or(0) {
+                                size_table.set(canon.as_str(), size)?;
+                            }
+                        }
+                        None => {
+                            size_table.remove(canon.as_str());
+                        }
                     }
                 }
             }
         };
-        let data = if &data[0..4] != b"Yaz0" && ext.starts_with('s') && ext != "sarc" {
+        Ok(data)
+    }
+
+    fn get_resource_data(&self, file: &Path) -> Result<Vec<u8>> {
+        if let Some(data) = self.compiled.get(file) {
+            return Ok(data.clone());
+        }
+        let data = self.get_resource_data_raw(file)?;
+        let ext = Self::resource_ext(file)?;
+        let data = if !data.starts_with(b"Yaz0") && ext.starts_with('s') && ext != "sarc" {
             compress(data)
         } else {
             data
         };
-        let _ = self.compiled.insert(file.to_owned(), data.to_vec());
         Ok(data)
     }
 
-    fn set_resource_size(&self, entry: &str, data: &[u8]) {
-        if !self.hash_table.is_file_modded(entry, data, true) {
-            return;
-        }
-        let mut size_table = self.size_table.lock().unwrap();
-        if let Some(size) = rstb::calc::estimate_from_slice_and_name(
-            data,
-            entry,
-            if self.be {
-                rstb::Endian::Big
-            } else {
-                rstb::Endian::Little
-            },
-        ) {
-            if size > size_table.get(entry).unwrap_or(0) {
-                size_table.set(entry, size);
-            }
+    fn modified_under(&self, root: &Path) -> Vec<PathBuf> {
+        // Modified files sorted by components: every path under `root` forms a
+        // contiguous block starting at the first path >= root, so each call is
+        // O(log n + block) instead of scanning the whole set.
+        let sorted = self.sorted_modified.get_or_init(|| {
+            let mut v: Vec<PathBuf> = Vec::new();
+            self.modified_files.scan(|f| v.push(f.clone()));
+            v.sort_unstable();
+            v
+        });
+        let start = sorted.partition_point(|p| p.as_path() < root);
+        sorted[start..]
+            .iter()
+            .take_while(|p| p.starts_with(root))
+            .cloned()
+            .collect()
+    }
+
+    fn set_resource_size(&self, entry: &str, data: &[u8]) -> Result<()> {
+        // Entries stored Yaz0-compressed are hashed/estimated from their
+        // decompressed form: XXH64(decompressed) == botw_utils::yaz0::hash,
+        // and rstb's estimator would decompress internally anyway. Decompress
+        // once here with roead instead of twice, byte-by-byte.
+        let decompressed;
+        let hash_data: &[u8] = if data.starts_with(b"Yaz0") {
+            decompressed = decompress(data)?;
+            &decompressed
         } else {
-            size_table.remove(entry);
+            data
+        };
+        if !self.hash_table.is_file_modded(entry, hash_data, true) {
+            return Ok(());
         }
+        // Estimate before taking the lock so Rayon workers don't queue behind
+        // the size table while hashing/parsing.
+        let size = rstb::calc::estimate_from_slice_and_name(hash_data, entry, self.rstb_endian());
+        let mut size_table = self.size_table.lock().unwrap();
+        match size {
+            Some(size) => {
+                if size > size_table.get(entry).unwrap_or(0) {
+                    size_table.set(entry, size)?;
+                }
+            }
+            None => {
+                size_table.remove(entry);
+            }
+        }
+        Ok(())
     }
 
     fn load_modified_files(&mut self) -> Result<()> {
@@ -239,20 +300,19 @@ impl Builder {
                 .filter_map(Result::ok)
                 .filter(|f| f.is_file() && f.file_name() != Some(OsStr::new(".db")))
                 .filter(|file| {
-                    !self.file_times.contains_key(file) || {
-                        fs::metadata(file)
-                            .unwrap()
-                            .modified()
-                            .unwrap()
-                            .duration_since(
-                                std::time::UNIX_EPOCH
-                                    .checked_add(std::time::Duration::from_secs(
-                                        *self.file_times.get(file).unwrap(),
-                                    ))
-                                    .unwrap(),
-                            )
-                            .is_ok()
+                    if !self.file_times.contains_key(file) {
+                        return true;
                     }
+                    let recorded = self.file_times[file];
+                    fs::metadata(file)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|modified| {
+                            std::time::UNIX_EPOCH
+                                .checked_add(std::time::Duration::from_secs(recorded))
+                                .map(|base| modified.duration_since(base).is_ok())
+                        })
+                        .unwrap_or(true)
                 })
             {
                 let _ = files.insert(file);
@@ -280,7 +340,9 @@ impl Builder {
                         .to_string_lossy()
                         .trim_end_matches(".info")
                         .into(),
-                    Byml::from_text(fs::read_to_string(&file)?)?,
+                    parse_byml(&fs::read_to_string(&file)?).with_context(|| {
+                        format!("Failed to parse actor info {}", file.display())
+                    })?,
                 );
                 Ok(actorinfo)
             })?,
@@ -384,8 +446,10 @@ impl Builder {
                     actors
                 }),
             );
+            let actor_info_out = self.out_content().join("Actor/ActorInfo.product.sbyml");
+            fs::create_dir_all(actor_info_out.parent().context("No parent???")?)?;
             fs::write(
-                self.out_content().join("Actor/ActorInfo.product.sbyml"),
+                actor_info_out,
                 compress(Byml::Map(info).to_binary(self.endian())),
             )?;
         }
@@ -411,15 +475,7 @@ impl Builder {
                     .filter_map(Result::ok)
                     .collect::<Vec<_>>()
                     .into_par_iter()
-                    .map(
-                        |file| -> Result<(
-                            std::collections::hash_map::IntoIter<
-                                smartstring::alias::String,
-                                roead::byml::Byml,
-                            >,
-                            Option<Event>,
-                        )> { Event::new(self, &file) },
-                    )
+                    .map(|file| -> Result<(Map, Option<Event>)> { Event::new(self, &file) })
                     .collect::<Result<Vec<_>>>()?
                     .into_par_iter()
                     .map(|(i, e)| (Some(i), e)),
@@ -427,7 +483,7 @@ impl Builder {
             if self.modified_files.any(|p| p.starts_with(&event_info_root)) {
                 println!("Building event info");
                 let data = Byml::Map(event_info).to_binary(self.endian());
-                self.set_resource_size("Event/EventInfo.product.byml", &data);
+                self.set_resource_size("Event/EventInfo.product.byml", &data)?;
                 let _ = self
                     .compiled
                     .insert("Event/EventInfo.product.sbyml".into(), compress(data));
@@ -452,61 +508,60 @@ impl Builder {
 
     fn build_texts(&self) -> Result<()> {
         let message_root = self.source_content().join("Message");
-        if self.modified_files.any(|f| f.starts_with(&message_root)) {
-            let pack_out = self.out_content().join("Pack");
-            fs::create_dir_all(&pack_out)?;
-            for dir in fs::read_dir(&message_root)?
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|e| e.is_dir())
-            {
-                let lang = dir
-                    .file_name()
-                    .context("Weird")?
-                    .to_str()
-                    .context("Weird")?;
-                println!("Building {} texts", lang);
-                let message_sarc = Arc::new(Mutex::new(SarcWriter::new(self.endian())));
-                let endian = if self.be {
-                    msyt::Endianness::Big
-                } else {
-                    msyt::Endianness::Little
-                };
-                glob::glob(dir.join("**/*.msyt").to_str().unwrap())?
-                    .filter_map(Result::ok)
-                    .collect::<Vec<_>>()
-                    .into_par_iter()
-                    .try_for_each(|f| -> Result<()> {
-                        let text = fs::read_to_string(&f)?;
-                        let msyt: msyt::Msyt = serde_yml::from_str(&text)
-                            .with_context(|| f.to_slash_lossy().to_string())
-                            .or_else(|e| {
-                                let deser = serde_yml::Deserializer::from_str(&text);
-                                serde_yml::with::singleton_map_recursive::deserialize(deser)
-                                    .context(e)
-                            })?;
-                        message_sarc.lock().unwrap().add_file(
-                            f.strip_prefix(&dir)?
-                                .with_extension("msbt")
-                                .to_slash_lossy(),
-                            msyt.into_msbt_bytes(endian)
-                                .map_err(|e| anyhow::anyhow!(e))?,
-                        );
-                        Ok(())
-                    })?;
-                let message_bytes = Arc::try_unwrap(message_sarc)
-                    .unwrap()
-                    .into_inner()?
-                    .to_binary();
-                let message_path = jstr!("Message/Msg_{lang}.product.ssarc");
-                self.set_resource_size(&message_path.replace(".ss", ".s"), &message_bytes);
-                let mut bootup_sarc = SarcWriter::new(self.endian());
-                bootup_sarc.add_file(&message_path, compress(message_bytes));
-                fs::write(
-                    pack_out.join(jstr!("Bootup_{lang}.pack")),
-                    bootup_sarc.to_binary(),
-                )?;
+        if !message_root.exists() {
+            return Ok(());
+        }
+        let pack_out = self.out_content().join("Pack");
+        fs::create_dir_all(&pack_out)?;
+        for dir in fs::read_dir(&message_root)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|e| e.is_dir())
+        {
+            if !self.modified_files.any(|f| f.starts_with(&dir)) {
+                continue;
             }
+            let lang = dir
+                .file_name()
+                .context("Weird")?
+                .to_str()
+                .context("Weird")?;
+            println!("Building {} texts", lang);
+            let endian = if self.be {
+                msyt::Endianness::Big
+            } else {
+                msyt::Endianness::Little
+            };
+            let entries = glob::glob(dir.join("**/*.msyt").to_str().unwrap())?
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|f| -> Result<(String, Vec<u8>)> {
+                    let text = fs::read_to_string(&f)?;
+                    let msyt = parse_msyt(&text).with_context(|| f.to_slash_lossy().to_string())?;
+                    Ok((
+                        f.strip_prefix(&dir)?
+                            .with_extension("msbt")
+                            .to_slash_lossy()
+                            .into_owned(),
+                        msyt.into_msbt_bytes(endian)
+                            .with_context(|| f.to_slash_lossy().to_string())?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut message_sarc = SarcWriter::new(self.endian());
+            for (name, data) in entries {
+                message_sarc.add_file(name, data);
+            }
+            let message_bytes = message_sarc.to_binary();
+            let message_path = jstr!("Message/Msg_{lang}.product.ssarc");
+            self.set_resource_size(&message_path.replace(".ss", ".s"), &message_bytes)?;
+            let mut bootup_sarc = SarcWriter::new(self.endian());
+            bootup_sarc.add_file(&message_path, compress(message_bytes));
+            fs::write(
+                pack_out.join(jstr!("Bootup_{lang}.pack")),
+                bootup_sarc.to_binary(),
+            )?;
         }
         Ok(())
     }
@@ -534,60 +589,99 @@ impl Builder {
                 anyhow::bail!("No event info???")
             }
         };
-        let mut files = Vec::with_capacity(self.modified_files.len());
-        self.modified_files.scan(|f| {
-            if let Ok(file) = f.strip_prefix(sarc_path) {
-                if file
-                    .ancestors()
-                    .skip(1)
-                    .all(|s| !SARC_EXTS.contains(&s.extension()))
-                    && !file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with('.'))
-                        .unwrap_or(true)
-                {
-                    files.push(sarc_path.join(file))
+        let mut files: Vec<PathBuf> = self
+            .modified_under(sarc_path)
+            .into_iter()
+            .filter(|f| {
+                if let Ok(file) = f.strip_prefix(sarc_path) {
+                    file.ancestors()
+                        .skip(1)
+                        .all(|s| !SARC_EXTS.contains(&s.extension()))
+                        && !file
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with('.'))
+                            .unwrap_or(true)
+                } else {
+                    false
                 }
-            }
-        });
+            })
+            .collect();
         files.extend(
             glob::glob(&sarc_path.join("**/*.*").to_string_lossy())?
                 .filter_map(Result::ok)
                 .filter(|f| f.is_dir()),
         );
-        files.into_iter()
-            .try_for_each(|f| -> Result<()> {
-                let add_path = jstr!(r#"{prefix}{&f.strip_prefix(&sarc_path)?.to_slash_lossy().trim_end_matches(".yml")}"#);
-                let data = if f.is_dir() && SARC_EXTS.contains(&f.extension()) {
-                    let mut sarc_writer = if let Some(data) = sarc.get_file(&*add_path) {
-                        SarcWriter::from_sarc(&Sarc::new(
-                            data
-                        )?)
+        // Snapshot existing nested archives before the parallel phase:
+        // SarcWriter::get_file needs `&mut self`, so it can't be called from a
+        // Rayon worker while the archive is shared.
+        let mut existing: HashMap<String, Vec<u8>> = HashMap::default();
+        for f in &files {
+            if f.is_dir() && SARC_EXTS.contains(&f.extension()) {
+                if let Ok(rel) = f.strip_prefix(&sarc_path) {
+                    let add_path =
+                        jstr!(r#"{prefix}{&rel.to_slash_lossy().trim_end_matches(".yml")}"#);
+                    if let Some(data) = sarc.get_file(&*add_path) {
+                        existing.insert(add_path, data.clone());
+                    }
+                }
+            }
+        }
+        // Convert/compress every member in parallel, then insert into the
+        // archive serially (SarcWriter is not Sync). Rayon's `collect` keeps
+        // the original order, so the archive bytes are unchanged.
+        let entries = {
+            let existing = &existing;
+            files
+                .into_par_iter()
+                .map(|f| -> Result<Option<(String, Vec<u8>)>> {
+                    let add_path = jstr!(r#"{prefix}{&f.strip_prefix(&sarc_path)?.to_slash_lossy().trim_end_matches(".yml")}"#);
+                    if f.is_dir() && SARC_EXTS.contains(&f.extension()) {
+                        let mut sarc_writer = if let Some(data) = existing.get(&add_path) {
+                            SarcWriter::from_sarc(&Sarc::new(
+                                data
+                            )?)
+                        } else {
+                            SarcWriter::new(self.endian())
+                        };
+                        let data = self.build_sarc(&f, &mut sarc_writer)?;
+                        if let Some(canon) = botw_utils::get_canon_name_without_root(&add_path) {
+                            self.set_resource_size(canon.as_str(), &data)?;
+                        }
+                        Ok(Some((add_path, data)))
+                    } else if f.is_file() {
+                        // Register in the RSTB from the *uncompressed* form:
+                        // identical result to hashing the Yaz0 bytes, but
+                        // without decompressing the file twice (once in
+                        // botw_utils::yaz0::hash, once inside rstb's estimator).
+                        let raw = self.get_resource_data_raw(&f)?;
+                        if let Some(canon) = botw_utils::get_canon_name_without_root(&add_path) {
+                            self.set_resource_size(canon.as_str(), &raw)?;
+                        }
+                        Ok(Some((add_path, raw)))
                     } else {
-                        SarcWriter::new(self.endian())
-                    };
-                    self.build_sarc(&f, &mut sarc_writer)?
-                } else if f.is_file() {
-                    self.get_resource_data(&f)?
+                        Ok(None)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        for (add_path, data) in entries {
+            let ext = add_path.rfind('.').map(|i| &add_path[i + 1..]);
+            sarc.add_file(
+                &add_path,
+                if !data.starts_with(b"Yaz0")
+                    && ext.map(|e| e.starts_with('s')).unwrap_or(false)
+                    && ext != Some("sarc")
+                {
+                    compress(data)
                 } else {
-                    return Ok(());
-                };
-                self.set_resource_size(&botw_utils::get_canon_name_without_root(&add_path), &data);
-                let ext = add_path.rfind('.').map(|i| &add_path[i + 1..]);
-                sarc.add_file(
-                    &add_path,
-                    if &data[0..4] != b"Yaz0"
-                        && ext.map(|e| e.starts_with('s')).unwrap_or(false)
-                        && ext != Some("sarc")
-                    {
-                        compress(data)
-                    } else {
-                        data
-                    },
-                );
-                Ok(())
-            })?;
+                    data
+                },
+            );
+        }
         if !sarc.files.is_empty() {
             Ok(sarc.to_binary())
         } else {
@@ -598,11 +692,12 @@ impl Builder {
     fn build_packs(&self) -> Result<()> {
         for root in [&self.aoc, &self.content] {
             let source_root = self.source.join(root);
+            let modified = self.modified_under(&source_root);
             let packs = glob::glob(&source_root.join("Pack/*.pack").to_string_lossy())?
                 .filter_map(Result::ok)
                 .filter(|f| {
                     SARC_EXTS.contains(&f.extension())
-                        && self.modified_files.any(|mf| mf.starts_with(f))
+                        && modified.iter().any(|mf| mf.starts_with(f))
                 })
                 .collect::<Vec<_>>();
             println!("Building {} packs", packs.len());
@@ -639,12 +734,7 @@ impl Builder {
                     if root == &self.aoc { "DLC" } else { "base" }
                 );
                 let yml_ext = Some(OsStr::new("yml"));
-                let mut files = Vec::with_capacity(self.modified_files.len());
-                self.modified_files.scan(|f| {
-                    if f.starts_with(&map_dir) {
-                        files.push(f.clone())
-                    }
-                });
+                let files = self.modified_under(&map_dir);
                 files.into_par_iter().try_for_each(|f| -> Result<()> {
                     let out = self
                         .output
@@ -673,6 +763,7 @@ impl Builder {
             phys_root.join("StaticCompound"),
             phys_root.join("TeraMeshRigidBody"),
         );
+        let all_modified = self.modified_under(&self.source);
         let misc_files: Vec<PathBuf> = [&self.aoc, &self.content]
             .into_iter()
             .flat_map(|r| {
@@ -682,13 +773,11 @@ impl Builder {
                     .collect::<Vec<PathBuf>>()
             })
             .flat_map(|s| {
-                let mut files = vec![];
-                self.modified_files.scan(|f| {
-                    if f.starts_with(&s) {
-                        files.push(f.clone());
-                    }
-                });
-                files
+                all_modified
+                    .iter()
+                    .filter(|f| f.starts_with(&s))
+                    .cloned()
+                    .collect::<Vec<PathBuf>>()
             })
             .filter(|f| {
                 !f.starts_with(&phys_root)
@@ -702,7 +791,7 @@ impl Builder {
                 fs::create_dir_all(out.parent().context("No parent???")?)?;
                 if let Some(canon) = self.get_canon_name(&f) {
                     let data = fs::read(f)?;
-                    self.set_resource_size(&canon, &data);
+                    self.set_resource_size(&canon, &data)?;
                     fs::write(&out, data)?;
                 } else {
                     fs::copy(f, &out)?;
@@ -723,7 +812,7 @@ impl Builder {
                 rstb::Endian::Big
             } else {
                 rstb::Endian::Little
-            })),
+            })?),
         )?;
         Ok(())
     }
@@ -780,7 +869,9 @@ impl Builder {
             println!("Nope, nothing to do");
             return Ok(());
         }
-        if self.source_content().join("Actor/ActorInfo").exists() {
+        let actor_info_root = self.source_content().join("Actor/ActorInfo");
+        if actor_info_root.exists() && self.modified_files.any(|f| f.starts_with(&actor_info_root))
+        {
             self.load_actorinfo()?;
         }
         self.build_actors()?;
@@ -854,11 +945,12 @@ mod tests {
             file_times: HashMap::default(),
             meta: HashMap::default(),
             modified_files: HashSet::with_hasher(FxBuildHasher),
+            sorted_modified: std::sync::OnceLock::new(),
             actorinfo: None,
-            hash_table: StockHashTable::new(&Platform::WiiU),
-            size_table: Arc::new(Mutex::new(ResourceSizeTable::new_from_stock(
-                rstb::Endian::Big,
-            ))),
+            hash_table: StockHashTable::new(Platform::WiiU),
+            size_table: Arc::new(Mutex::new(
+                ResourceSizeTable::new_from_stock(rstb::Endian::Big).unwrap(),
+            )),
             content: PathBuf::from("content"),
             aoc: PathBuf::from("aoc/0010"),
             output: "test/project/build".into(),
@@ -891,9 +983,11 @@ mod tests {
 
     #[test]
     fn glob_test() {
-        dbg!(glob::glob("test/project/content/Pack/**/*.*")
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>());
+        dbg!(
+            glob::glob("test/project/content/Pack/**/*.*")
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>()
+        );
     }
 }
