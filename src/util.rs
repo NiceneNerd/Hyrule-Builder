@@ -292,6 +292,84 @@ pub fn parse_msyt(text: &str) -> Result<msyt::Msyt> {
         .or_else(|_| parse_msyt_once(&normalize_legacy_msyt_controls(text)).map(finalize_msyt))
 }
 
+fn rd_u16(data: &[u8], p: usize, big: bool) -> u16 {
+    let b = [data[p], data[p + 1]];
+    if big {
+        u16::from_be_bytes(b)
+    } else {
+        u16::from_le_bytes(b)
+    }
+}
+
+fn rd_u32(data: &[u8], p: usize, big: bool) -> u32 {
+    let b: [u8; 4] = data[p..p + 4].try_into().unwrap();
+    if big {
+        u32::from_be_bytes(b)
+    } else {
+        u32::from_le_bytes(b)
+    }
+}
+
+/// Old Hyrule Builder artifacts wrote the ATR1 section with `attribute_size`
+/// 0 even when a string pool was present, which msbt-rs rejects (string
+/// attributes must be size 4). Patch the field to 4 and retry. Original game
+/// files are unaffected: their ATR1 sections are either empty (which parses
+/// fine already) or already size 4.
+fn patch_atr1_attribute_size(data: &mut [u8]) -> bool {
+    const HEADER: usize = 0x20;
+    if data.len() < HEADER || &data[..8] != b"MsgStdBn" {
+        return false;
+    }
+    let big = match [data[8], data[9]] {
+        [0xFE, 0xFF] => true,
+        [0xFF, 0xFE] => false,
+        _ => return false,
+    };
+    let sections = rd_u16(data, 14, big) as usize;
+    let mut pos = HEADER;
+    for _ in 0..sections {
+        if pos + 16 > data.len() {
+            return false;
+        }
+        let size = rd_u32(data, pos + 4, big) as usize;
+        if &data[pos..pos + 4] == b"ATR1" {
+            if size < 8 {
+                return false;
+            }
+            // Section body: entry_count u32, then attribute_size u32.
+            let field = pos + 16 + 4;
+            if rd_u32(data, field, big) == 0 {
+                let bytes = if big {
+                    4u32.to_be_bytes()
+                } else {
+                    4u32.to_le_bytes()
+                };
+                data[field..field + 4].copy_from_slice(&bytes);
+                return true;
+            }
+            return false;
+        }
+        pos = (pos + 16 + size + 15) & !15;
+    }
+    false
+}
+
+/// Parse MSBT bytes, falling back to an ATR1 attribute-size repair for old
+/// build artifacts.
+pub fn parse_msbt_bytes(data: &[u8]) -> Result<msyt::Msyt> {
+    match msyt::Msyt::from_msbt_bytes(data) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            let mut patched = data.to_vec();
+            if patch_atr1_attribute_size(&mut patched) {
+                msyt::Msyt::from_msbt_bytes(&patched).map_err(|_| e)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 pub fn parse_aamp(file: &Path) -> Result<ParameterIO> {
     if file.extension() == Some(std::ffi::OsStr::new("yml")) {
         parse_aamp_text(&std::fs::read_to_string(file)?)

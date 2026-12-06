@@ -1,5 +1,5 @@
 use super::util::*;
-use anyhow::{Context, Result, anyhow, format_err};
+use anyhow::{Context, Result, anyhow};
 use colored::*;
 use fs_err as fs;
 use join_str::jstr;
@@ -350,10 +350,9 @@ impl Unbuilder<'_> {
                 }
                 fs::write(
                     out,
-                    serde_yml::to_string(
-                        &msyt::Msyt::from_msbt_bytes(file.data())
-                            .map_err(|e| format_err!("{}", e))?,
-                    )?,
+                    serde_yml::to_string(&parse_msbt_bytes(file.data()).with_context(|| {
+                        format!("Failed to parse MSBT {}", file.name().unwrap())
+                    })?)?,
                 )?;
                 Ok(())
             })?;
