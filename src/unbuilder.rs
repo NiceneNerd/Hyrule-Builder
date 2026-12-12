@@ -350,7 +350,7 @@ impl Unbuilder<'_> {
                 }
                 fs::write(
                     out,
-                    serde_yml::to_string(&parse_msbt_bytes(file.data()).with_context(|| {
+                    msyt_to_yaml(&parse_msbt_bytes(file.data()).with_context(|| {
                         format!("Failed to parse MSBT {}", file.name().unwrap())
                     })?)?,
                 )?;

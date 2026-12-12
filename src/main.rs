@@ -158,9 +158,10 @@ fn main() -> Result<()> {
                 |path| dunce::canonicalize(path).expect("Provided path was invalid"),
             );
             let config: Option<BuildConfig> = if source.join("config.yml").exists() {
-                Some(serde_yml::from_reader(&std::fs::File::open(
-                    source.join("config.yml"),
-                )?)?)
+                Some(serde_ryml::from_reader_with(
+                    &std::fs::File::open(source.join("config.yml"))?,
+                    serde_ryml::ReadOptions::serde_yaml(),
+                )?)
             } else {
                 None
             };

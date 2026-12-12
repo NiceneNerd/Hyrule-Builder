@@ -214,10 +214,27 @@ pub fn parse_aamp_text(text: &str) -> Result<ParameterIO> {
 }
 
 fn parse_msyt_once(text: &str) -> Result<msyt::Msyt> {
-    serde_yml::from_str(text).or_else(|e| {
-        let deser = serde_yml::Deserializer::from_str(text);
-        serde_yml::with::singleton_map_recursive::deserialize(deser).context(e)
+    let options = serde_ryml::ReadOptions::serde_yaml();
+    serde_ryml::from_str_with(text, options).or_else(|e| {
+        #[derive(serde::Deserialize)]
+        struct LegacyMsyt(#[serde(with = "serde_ryml::with::singleton_map_recursive")] msyt::Msyt);
+        serde_ryml::from_str_with::<LegacyMsyt>(text, options)
+            .map(|legacy| legacy.0)
+            .context(e)
     })
+}
+
+/// Serialize MSYT in the classic singleton-map YAML form (`- text: ...`).
+/// The `!tag` form is not round-trippable: controls nesting tagged enums
+/// (e.g. `icon: !x 12`) fail to parse back under serde's internally tagged
+/// enum rules, while the map form parses through the primary path.
+pub fn msyt_to_yaml(msyt: &msyt::Msyt) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct MapForm<'a>(#[serde(with = "serde_ryml::with::singleton_map_recursive")] &'a msyt::Msyt);
+    Ok(serde_ryml::to_string_with(
+        &MapForm(msyt),
+        serde_ryml::WriteOptions::serde_yaml(),
+    )?)
 }
 
 fn normalize_legacy_msyt_controls(text: &str) -> String {

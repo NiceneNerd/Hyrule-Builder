@@ -258,10 +258,16 @@ impl Settings {
         if !path.exists() {
             let settings = Self::default();
             std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(path, serde_yml::to_string(&settings)?)?;
+            std::fs::write(
+                path,
+                serde_ryml::to_string_with(&settings, serde_ryml::WriteOptions::serde_yaml())?,
+            )?;
             Ok(settings)
         } else {
-            Ok(serde_yml::from_reader(&std::fs::File::open(path)?)?)
+            Ok(serde_ryml::from_reader_with(
+                &std::fs::File::open(path)?,
+                serde_ryml::ReadOptions::serde_yaml(),
+            )?)
         }
     }
 
@@ -270,6 +276,10 @@ impl Settings {
         if !path.exists() {
             std::fs::create_dir_all(path.parent().unwrap())?;
         }
-        Ok(serde_yml::to_writer(&std::fs::File::create(path)?, self)?)
+        Ok(serde_ryml::to_writer_with(
+            &std::fs::File::create(path)?,
+            self,
+            serde_ryml::WriteOptions::serde_yaml(),
+        )?)
     }
 }
