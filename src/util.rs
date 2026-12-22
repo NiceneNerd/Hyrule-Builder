@@ -213,100 +213,12 @@ pub fn parse_aamp_text(text: &str) -> Result<ParameterIO> {
     Err(ParameterIO::from_text(text).unwrap_err().into())
 }
 
-fn parse_msyt_once(text: &str) -> Result<msyt::Msyt> {
-    let options = serde_ryml::ReadOptions::serde_yaml();
-    serde_ryml::from_str_with(text, options).or_else(|e| {
-        #[derive(serde::Deserialize)]
-        struct LegacyMsyt(#[serde(with = "serde_ryml::with::singleton_map_recursive")] msyt::Msyt);
-        serde_ryml::from_str_with::<LegacyMsyt>(text, options)
-            .map(|legacy| legacy.0)
-            .context(e)
-    })
-}
-
-/// Serialize MSYT in the classic singleton-map YAML form (`- text: ...`).
-/// The `!tag` form is not round-trippable: controls nesting tagged enums
-/// (e.g. `icon: !x 12`) fail to parse back under serde's internally tagged
-/// enum rules, while the map form parses through the primary path.
-pub fn msyt_to_yaml(msyt: &msyt::Msyt) -> Result<String> {
-    #[derive(serde::Serialize)]
-    struct MapForm<'a>(#[serde(with = "serde_ryml::with::singleton_map_recursive")] &'a msyt::Msyt);
-    Ok(serde_ryml::to_string_with(
-        &MapForm(msyt),
-        serde_ryml::WriteOptions::serde_yaml(),
-    )?)
-}
-
-fn normalize_legacy_msyt_controls(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut output: Vec<String> = Vec::with_capacity(lines.len() + 8);
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        output.push(line.to_owned());
-        if line.trim() == "kind: raw" {
-            let kind_indent = line.len() - line.trim_start().len();
-            let mut j = i + 1;
-            while j < lines.len() && lines[j].trim().is_empty() {
-                j += 1;
-            }
-            if j < lines.len() {
-                let group = lines[j];
-                let group_indent = group.len() - group.trim_start().len();
-                if group_indent >= kind_indent
-                    && let Some((key, _)) = group.trim_start().split_once(':')
-                {
-                    output.push(format!("{}type: {}", " ".repeat(group_indent), key));
-                    let mut k = j + 1;
-                    let dedent = if k < lines.len() && !lines[k].trim().is_empty() {
-                        (lines[k].len() - lines[k].trim_start().len()).saturating_sub(group_indent)
-                    } else {
-                        0
-                    };
-                    while k < lines.len() {
-                        let child = lines[k];
-                        let child_indent = child.len() - child.trim_start().len();
-                        if !child.trim().is_empty() && child_indent <= group_indent {
-                            break;
-                        }
-                        if child.trim().is_empty() {
-                            output.push(String::new());
-                        } else {
-                            let cut = dedent.min(child_indent - group_indent);
-                            output.push(format!(
-                                "{}{}",
-                                " ".repeat(child_indent - cut),
-                                child.trim_start()
-                            ));
-                        }
-                        k += 1;
-                    }
-                    i = k;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    output.join("\n")
-}
-
-fn finalize_msyt(mut msyt: msyt::Msyt) -> msyt::Msyt {
-    if msyt.msbt.atr1_unknown.is_some_and(|size| size != 4)
-        && msyt
-            .entries
-            .values()
-            .any(|entry| entry.attributes.is_some())
-    {
-        msyt.msbt.atr1_unknown = Some(4);
-    }
-    msyt
-}
-
 pub fn parse_msyt(text: &str) -> Result<msyt::Msyt> {
-    parse_msyt_once(text)
-        .map(finalize_msyt)
-        .or_else(|_| parse_msyt_once(&normalize_legacy_msyt_controls(text)).map(finalize_msyt))
+    Ok(msyt::yaml::from_str(text)?)
+}
+
+pub fn msyt_to_yaml(msyt: &msyt::Msyt) -> Result<String> {
+    Ok(msyt::yaml::to_string(msyt)?)
 }
 
 fn rd_u16(data: &[u8], p: usize, big: bool) -> u16 {

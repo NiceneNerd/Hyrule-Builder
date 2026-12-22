@@ -440,14 +440,15 @@ dependencies = [
 
 [[package]]
 name = "msyt"
-version = "2.0.1"
-source = "git+https://github.com/NiceneNerd/msyt?tag=v2.0.1#a195ef8e479dfd2f782b99cb296e4ca2a57a4e97"
+version = "2.1.0"
+source = "git+https://github.com/NiceneNerd/msyt?tag=v2.1.0#6b9d838a996592dd68fc2e33d7fd5323efc9bc51"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "indexmap",
  "msbt",
  "serde",
+ "serde-ryml",
 ]
 
 [[package]]

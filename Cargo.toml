@@ -15,7 +15,7 @@ dunce = "1.0"
 fs-err = "2.8"
 join_str = "0.1.0"
 glob = "0.3"
-msyt = { git = "https://github.com/NiceneNerd/msyt", tag = "v2.0.1" }
+msyt = { git = "https://github.com/NiceneNerd/msyt", tag = "v2.1.0", features = ["yaml"] }
 path-slash = "0.2.1"
 phf = { version = "0.11.2", features = ["macros"] }
 rayon = "1"
