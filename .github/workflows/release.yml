@@ -17,13 +17,10 @@ jobs:
             name: windows
             ext: .exe
     steps:
-      - uses: actions/checkout@master
-      - name: Install Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: nightly
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build
-        run: cargo +nightly build --release
+        run: cargo build --release
       - uses: Shopify/upload-to-release@v1.0.1
         name: Upload artifacts
         with:

@@ -43,7 +43,7 @@ Switch layout (note: title IDs are case sensitive):
         └── (content folders, e.g. Map, Pack, etc.)
 ```
 
-### Create a New Proejct
+### Create a New Project
 
 To create a new, blank mod project, run `hyrule_builder init`, which will prepare a new project in
 the current working directory. Pass the `--be` flag if creating a Wii U mod. The basic folder 
@@ -61,7 +61,7 @@ format as described above. Then run the `init` command with the `-s/--source` fl
 For details on initializing projects, see the help for the `init` command:
 
 ```none
-hyrule_builder init 0.9.0
+hyrule_builder init 1.0.0
 Create a new source-like mod project
 
 USAGE:
@@ -86,7 +86,7 @@ By default, when you build a project, the output files will be stored in the `bu
 project. For full information on building and its options, consult the usage info below:
 
 ```none
-hyrule_builder build 0.10.0
+hyrule_builder build 1.0.0
 Build a mod from a source-like structure into binary game files 
 Note: Flags can be set using a config.yml file. See readme for details
 
@@ -142,7 +142,7 @@ Once your game dump settings are configured, you can use the `add` command to ad
 dump. Usage information:
 
 ```none
-hyrule_builder add 0.9.0
+hyrule_builder add 1.0.0
 Add new content to the active mod project
 
 USAGE:

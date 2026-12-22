@@ -13,9 +13,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
-      with:
-        toolchain: nightly
+    - name: Format check
+      run: cargo fmt --check
+    - name: Check
+      run: cargo check --all-targets
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --release --verbose

@@ -1,6 +1,6 @@
 [package]
 name = "hyrule-builder"
-version = "0.12.0"
+version = "1.0.0"
 edition = "2024"
 readme = "README.md"
 rust-version = "1.100"
